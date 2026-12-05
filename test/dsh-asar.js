@@ -11,6 +11,13 @@
  * relative to the end of the whole header block, i.e. `8 + headerSize`; `offset`/`size` are JSON
  * strings in some writer versions and numbers in others, so both are read through `Number()`.
  *
+ * The JSON length at byte 12 is the only correct end for the JSON, and it has to be read from
+ * there rather than derived from `headerSize`. Up to DSH 0.2.1 the two agreed closely enough that
+ * slicing to `8 + headerSize` and calling `.trim()` worked; 0.2.2-rc.5 pads the header block to a
+ * boundary with **NUL bytes** (three of them here), and `String#trim()` does not strip `U+0000`
+ * because it is not whitespace. The result was a header that still carried its padding into
+ * `JSON.parse` and threw `Unexpected non-whitespace character after JSON at position 5671389`.
+ *
  * Nothing here is imported by `src/` — this is test infrastructure only, and every caller has to
  * cope with the app being absent (a checkout on a machine that does not run DSH Desktop).
  */
@@ -49,7 +56,7 @@ function load() {
   archive = {
     bytes,
     headerSize,
-    header: JSON.parse(bytes.toString('utf8', 16, 8 + headerSize).trim()),
+    header: JSON.parse(bytes.toString('utf8', 16, 16 + bytes.readUInt32LE(12))),
   }
   return archive
 }

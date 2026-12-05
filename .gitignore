@@ -13,6 +13,11 @@ dist/
 # Throwaway edit scripts: anchored swaps, run once, never needed again.
 .tmp-*
 
+# Pre-rewrite copies of the profile patch. `npm run presets:write` makes one on every run
+# (`cordis.patch.yml.bak-before-restate`), and hand edits make their own, so the pattern is
+# ignored rather than any single name. The history is in git either way.
+*.bak-*
+
 # Install tarballs from `npm pack`. Derived, 3.3 MB, rebuilt from the tree in seconds — and the
 # install steps in README/CONTRIBUTING assume you build your own rather than reuse one.
 *.tgz

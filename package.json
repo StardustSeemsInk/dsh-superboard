@@ -1,6 +1,6 @@
 {
   "name": "dsh-superboard",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "description": "Agent-editable board for DeepSeek Harness — the canvas replaces the conversation box as the primary UI surface.",
   "type": "module",
