@@ -30,7 +30,7 @@ An agent-editable board for [DeepSeek Harness](https://github.com/deepseek-ai) �
 ### 看板
 
 - **多页看板**，作用域是**对话**（一个对话一块看板）。
-- **八种块**：标题 / 正文 / 列表 / 代码 / UML / 图片 / PDF 页 / 分组。
+- **九种块**：标题 / 正文 / 列表 / 代码 / UML / 图片 / PDF 页 / 分组 / 实时图表。
 - **容器可嵌套**：`group` 里可以再放 `group`，层级不限。
 - **六种排版模板**：`flow`（竖排）/ `row`（横排换行）/ `columns`（N 等分列）/ `grid`（卡片填满宽度）/ `masonry`（瀑布流，卡片各随高度）/ `canvas`（不排版，只做个盒子）。
   **没有任何块带坐标**——容器声明它怎么安排子块，坐标不是块的事。
@@ -51,7 +51,7 @@ An agent-editable board for [DeepSeek Harness](https://github.com/deepseek-ai) �
 - **region**：只做标注和底色，**不参与排版**（要排版请用 `group`）。一个块最多属于一个 region。
 - **revision 闸**：每次写入都要带 `expected_revision`，并发写会被拒绝而不是静默覆盖。
 
-### 工具（刻意只有四个）
+### 工具（刻意只有五个）
 
 | 工具 | 作用 |
 | --- | --- |
@@ -59,8 +59,11 @@ An agent-editable board for [DeepSeek Harness](https://github.com/deepseek-ai) �
 | `board_read` | 按需读取真正的文本——页面、块、箭头、region |
 | `board_apply` | **唯一写入口**，一批有序操作原子生效 |
 | `board_query` | 沿箭头提问（谁依赖 X、X 指向谁、两点之间怎么走） |
+| `board_import` | **只读**另一个对话的看板，返回完整源板与一份可交给 `board_apply` 的 op 批次 |
 
-支撑它们的还有：**常驻大纲**（每步注入一小段，细节由 Agent 按需拉取，所以从没打开过看板的对话不会为此花掉提示预算），以及两个投影（`board`、`boardActivity`）。
+`board_import` 只读不是保守，是结构决定的：看板是自己 `board_apply` 调用序列的折叠结果，所以 `board_apply` 必须是**唯一**能让东西出现在看板上的路径。再来一个会写的工具就是第二条写路径，两条迟早会漂开。它读，你 apply。
+
+支撑它们的还有：**常驻大纲**（每步注入一小段，细节由 Agent 按需拉取，所以从没打开过看板的对话不会为此花掉提示预算），以及两个投影（`board`、`boardActivity`）。`live-chart` 的数字**不在这条路上**——它们走独立的 `/dsh-superboard/live/` 通道，因为每个训练 step 都变的值没法变成一次工具调用，也不该进文档和哈希。
 
 ### 读对话（看板右侧的阅读栏）
 
