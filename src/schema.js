@@ -110,6 +110,51 @@ const block = z.discriminatedUnion('kind', [
      */
     layout: layout.optional(),
   }),
+  z.object({
+    ...baseBlock,
+    kind: z.literal('live-chart'),
+    /** Which source to stream. The numbers are not in this document. */
+    source: z.string(),
+    title: z.string().optional(),
+    /**
+     * Which fields to draw, and how.
+     *
+     * A series key is a **column name in the incoming rows**, so this is the block's entire
+     * mapping from wire data to picture. A key with no matching column draws nothing, which is
+     * the visible form of "the writer used a different name".
+     */
+    series: z.array(
+      z.object({
+        key: z.string(),
+        label: z.string().optional(),
+        axis: z.enum(['left', 'right']).optional(),
+        color: z.string().optional(),
+      }),
+    ),
+    /**
+     * The axis title.
+     *
+     * There is deliberately no `key` here. The x value is normalised to `x` when the point is
+     * written — the writer picks the column with a request header and is told which one it used
+     * — so by the time this block reads anything, the key is already gone. A field naming a
+     * column the block will never see would be a field that lies.
+     */
+    x: z.object({ label: z.string().optional() }).optional(),
+    /** Draw the value axis logarithmically. A display choice only; nothing is transformed. */
+    logScale: z.boolean().optional(),
+    /** Latest-value readouts, shown above the plot. */
+    metrics: z
+      .array(
+        z.object({
+          key: z.string(),
+          label: z.string().optional(),
+          unit: z.string().optional(),
+          /** `percent` multiplies by 100 and appends `%`; `auto` picks a sensible precision. */
+          format: z.enum(['auto', 'percent']).optional(),
+        }),
+      )
+      .optional(),
+  }),
 ])
 
 const page = z.object({

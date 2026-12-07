@@ -45,6 +45,7 @@ import {
 } from './model.js'
 import { diagnoseModel } from './diagnose.js'
 import { attachNodeHints } from './uml.js'
+import { isFieldKey, isSourceName } from './live.js'
 
 /** The tool whose calls this fold consumes. */
 export const BOARD_TOOL_NAME = 'board_apply'
@@ -652,6 +653,118 @@ function opDeletePage(model, op) {
   return { ...model, pages: model.pages.filter((candidate) => candidate.id !== page.id) }
 }
 
+/** Guard: these fields only mean anything on a `live-chart`. */
+function requireLiveChart(block, field) {
+  if (block.kind !== 'live-chart') {
+    throw new BoardOpError(
+      `block ${JSON.stringify(block.slug)} is a ${block.kind}; only a live-chart carries ${JSON.stringify(field)}`,
+    )
+  }
+}
+
+/**
+ * Validate a live source name.
+ *
+ * Checked against the same pattern the HTTP route uses, imported rather than copied: the two
+ * must agree, and a block naming a source the route would reject is a chart that renders nothing
+ * with no error anywhere to explain it.
+ *
+ * @param value - the op's `source`.
+ * @returns the name.
+ */
+function requireLiveSource(value) {
+  if (!isSourceName(value)) {
+    throw new BoardOpError(
+      `"source" must match /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/ — that is, letters, digits, ` +
+        `underscore, dot and dash, not starting with a dot or dash. Got ${JSON.stringify(value)}.`,
+    )
+  }
+  return value
+}
+
+/**
+ * Validate the series list.
+ *
+ * At least one series, because a chart with no keys draws axes around nothing and looks like a
+ * data problem rather than a block problem. Duplicate keys are rejected rather than merged: two
+ * entries naming one column is a mistake in the block, and silently drawing the first would hide
+ * whichever one the author meant to change.
+ *
+ * @param value - the op's `series`.
+ * @returns the normalised series.
+ */
+function normaliseSeries(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new BoardOpError(
+      'a live-chart needs "series": at least one { key } naming a column in the data, e.g. ' +
+        '[{"key":"loss","label":"训练 loss"},{"key":"acc","axis":"right"}].',
+    )
+  }
+  const seen = new Set()
+  return value.map((entry, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new BoardOpError(`series[${index}] must be an object with at least a "key"`)
+    }
+    if (!isFieldKey(entry.key)) {
+      throw new BoardOpError(
+        `series[${index}].key must match /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/. Got ${JSON.stringify(entry.key)}.`,
+      )
+    }
+    if (seen.has(entry.key)) {
+      throw new BoardOpError(
+        `series names ${JSON.stringify(entry.key)} twice. One column is one series; give them ` +
+          'different keys or drop the duplicate.',
+      )
+    }
+    seen.add(entry.key)
+    return {
+      key: entry.key,
+      ...(typeof entry.label === 'string' ? { label: entry.label } : {}),
+      ...(entry.axis === 'right' ? { axis: 'right' } : {}),
+      ...(typeof entry.color === 'string' ? { color: entry.color } : {}),
+    }
+  })
+}
+
+/**
+ * Validate the axis title object.
+ *
+ * @param value - the op's `x`.
+ * @returns `{label}` or an empty object.
+ */
+function normaliseAxisTitle(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new BoardOpError('"x" must be an object such as {"label":"step"}')
+  }
+  return typeof value.label === 'string' ? { label: value.label } : {}
+}
+
+/**
+ * Validate the metrics list.
+ *
+ * @param value - the op's `metrics`.
+ * @returns the normalised metrics.
+ */
+function normaliseMetrics(value) {
+  if (!Array.isArray(value)) throw new BoardOpError('"metrics" must be an array of { key }')
+  return value.map((entry, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new BoardOpError(`metrics[${index}] must be an object with at least a "key"`)
+    }
+    if (!isFieldKey(entry.key)) {
+      throw new BoardOpError(
+        `metrics[${index}].key must match /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/. Got ${JSON.stringify(entry.key)}.`,
+      )
+    }
+    return {
+      key: entry.key,
+      ...(typeof entry.label === 'string' ? { label: entry.label } : {}),
+      ...(typeof entry.unit === 'string' ? { unit: entry.unit } : {}),
+      ...(entry.format === 'percent' ? { format: 'percent' } : {}),
+    }
+  })
+}
+
 /** Build a block of the requested kind from the op's flat content fields. */
 function buildBlock(op, context, model, page, id) {
   const kind = requireOneOf(op.kind, BLOCK_KINDS, 'block kind')
@@ -733,6 +846,16 @@ function buildBlock(op, context, model, page, id) {
               ),
             }),
       }
+    case 'live-chart':
+      return {
+        ...base,
+        source: requireLiveSource(op.source),
+        ...(typeof op.title === 'string' ? { title: op.title } : {}),
+        series: normaliseSeries(op.series),
+        ...(op.x === undefined ? {} : { x: normaliseAxisTitle(op.x) }),
+        ...(op.logScale === true ? { logScale: true } : {}),
+        ...(op.metrics === undefined ? {} : { metrics: normaliseMetrics(op.metrics) }),
+      }
     default:
       throw new BoardOpError(`unsupported block kind ${JSON.stringify(kind)}`)
   }
@@ -757,6 +880,8 @@ function slugSource(block) {
       return `${block.diagram ?? 'uml'}-${block.source ?? ''}`.slice(0, 24)
     case 'list':
       return block.items?.[0]?.text ?? 'list'
+    case 'live-chart':
+      return block.title ?? block.source ?? 'chart'
     default:
       return 'block'
   }
@@ -825,6 +950,13 @@ function opUpdateBlock(model, op, context) {
     'page',
     'crop',
     'title',
+    // `live-chart`. `source` and `title` are in the shared list above; these three are only
+    // meaningful on that kind and are absent everywhere else, so a stray `update_block` carrying
+    // one would write a field no renderer reads. Guarded by kind below rather than here.
+    'series',
+    'x',
+    'logScale',
+    'metrics',
   ]
   let touched = false
   for (const field of patchable) {
@@ -835,7 +967,24 @@ function opUpdateBlock(model, op, context) {
     else if (field === 'crop') patched.crop = normaliseCrop(op.crop)
     else if (field === 'page') patched.page = requirePageNumber(op.pdfPage ?? op.page)
     else if (field === 'ordered') patched.ordered = op.ordered === true
-    else patched[field] = typeof op[field] === 'string' ? op[field].normalize('NFC') : op[field]
+    else if (field === 'series') {
+      requireLiveChart(block, 'series')
+      patched.series = normaliseSeries(op.series)
+    } else if (field === 'x') {
+      requireLiveChart(block, 'x')
+      patched.x = normaliseAxisTitle(op.x)
+    } else if (field === 'metrics') {
+      requireLiveChart(block, 'metrics')
+      const metrics = normaliseMetrics(op.metrics)
+      if (metrics.length === 0) delete patched.metrics
+      else patched.metrics = metrics
+    } else if (field === 'logScale') {
+      requireLiveChart(block, 'logScale')
+      // Absence is the default, so turning it off removes the field rather than storing `false`:
+      // a document that only ever grows keys cannot be compared against a fresh one.
+      if (op.logScale === true) patched.logScale = true
+      else delete patched.logScale
+    } else patched[field] = typeof op[field] === 'string' ? op[field].normalize('NFC') : op[field]
   }
   if (Array.isArray(op.anchors)) {
     touched = true

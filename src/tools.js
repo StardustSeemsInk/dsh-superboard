@@ -29,7 +29,7 @@ import { BoardOpError, applyOps, previewRevision, OP_NAMES } from './fold.js'
 import { importOps, readSourceBoard } from './import.js'
 import { EDGE_RELS, LAYOUT_TEMPLATES, parseRevSeq } from './model.js'
 import { renderTextTable } from './pdf.js'
-import { blockIndex } from './runtime.js'
+import { blockIndex, LIVE_ROUTE } from './runtime.js'
 import {
   arrayOf,
   bool,
@@ -734,6 +734,23 @@ function renderBlock(block, notes = [], fact = undefined) {
       }${tail}`
     }    case 'group':
       return `${head}\ntitle: ${block.title ?? '(none)'}\nchildren: ${block.children.join(', ')}${tail}`
+    case 'live-chart': {
+      // The URL is the whole reason this block gets a bespoke rendering: the Agent's next action is
+      // almost always to write to the source, and the address is a convention it would otherwise
+      // have to reconstruct from a `series` list.
+      const series = (block.series ?? [])
+        .map((entry) => `${entry.key}${entry.label === undefined ? '' : `=${entry.label}`}${entry.axis === 'right' ? '(right axis)' : ''}`)
+        .join(' · ')
+      const metrics = (block.metrics ?? []).map((entry) => entry.key).join(' · ')
+      return (
+        `${head}\n` +
+        `source: ${block.source}\n` +
+        `write: POST ${LIVE_ROUTE}${encodeURIComponent(block.source)}  {${['step', ...(block.series ?? []).map((entry) => entry.key)].map((key) => `"${key}":…`).join(',')}}\n` +
+        `series: ${series}${metrics === '' ? '' : `\nmetrics: ${metrics}`}` +
+        `${block.x?.label === undefined ? '' : `\nx: ${block.x.label}`}` +
+        `${block.logScale === true ? '\nlog: yes' : ''}${tail}`
+      )
+    }
     default:
       return `${head}\n${JSON.stringify(block, null, 2)}${tail}`
   }
@@ -814,6 +831,22 @@ function operationSchema() {
       ['template'],
       'group: how this container arranges its children. Omit to use the default flow.',
     ),
+    // live-chart. `series` is an array of objects rather than a closed object because its entries
+    // are uniform and their order is the draw order; the per-entry shape is checked in `execute`,
+    // where the message can repeat the field names the model just got wrong.
+    series: arrayOf(
+      'live-chart: which columns to draw, in order — { key, label?, axis?: "left"|"right", ' +
+        'color? }. `key` is a field name in the incoming rows. At least one is required.',
+    ),
+    x: openObject(
+      'live-chart: the x axis title — { label }. There is no key here: the x column is chosen by ' +
+        'the writer (header `x-dsh-x-key`, default "step") and normalised to a plain number.',
+    ),
+    logScale: bool('live-chart: draw the value axis logarithmically. Display only; no data is transformed.'),
+    metrics: arrayOf(
+      'live-chart: latest-value readouts shown above the plot — { key, label?, unit?, ' +
+        'format?: "auto"|"percent" }.',
+    ),
   }
 
   return {
@@ -839,6 +872,7 @@ function operationSchema() {
               'image',
               'pdf-page',
               'group',
+              'live-chart',
             ]),
             slug: str('Preferred address. A suffix is added when taken.'),
             after: str('Insert after this block.'),
@@ -1091,6 +1125,7 @@ function executeApply(doc, args) {
     renamed,
     warnings,
     dangling,
+    liveSources: liveSourcesFor(next, before, args.ops),
   })
 
   return {
@@ -1106,6 +1141,47 @@ function executeApply(doc, args) {
     pages,
     text,
   }
+}
+
+/**
+ * The live sources a batch made reference to, with the address to write each one.
+ *
+ * Only charts that this batch **created or pointed somewhere new** are reported. A board that
+ * already had three charts would otherwise repeat all three URLs on every unrelated edit, and a
+ * repeated hint is a hint the model learns to skip.
+ *
+ * @param next - the model after the batch.
+ * @param before - the index before the batch.
+ * @param ops - the ops that were applied.
+ * @returns `[{source, url, shape}]`.
+ */
+function liveSourcesFor(next, before, ops) {
+  const touched = new Set()
+  for (const op of ops) {
+    if (op?.op === 'add_block' && op.kind === 'live-chart' && typeof op.source === 'string') {
+      touched.add(op.source)
+    }
+    // On an update, only a changed source counts: re-adding a title should not re-explain a URL.
+    if (op?.op === 'update_block' && typeof op.source === 'string') touched.add(op.source)
+  }
+  if (touched.size === 0) return []
+
+  const out = []
+  for (const page of next.pages) {
+    for (const block of page.blocks) {
+      if (block.kind !== 'live-chart' || !touched.has(block.source)) continue
+      if (out.some((entry) => entry.source === block.source)) continue
+      const keys = (block.series ?? []).map((entry) => entry.key)
+      out.push({
+        source: block.source,
+        url: `${LIVE_ROUTE}${encodeURIComponent(block.source)}`,
+        // A concrete row rather than "your fields here": the point of the hint is that it can be
+        // pasted into a loop and work on the first try.
+        shape: `"step":1,${keys.map((key) => `"${key}":0.0`).join(',')}`,
+      })
+    }
+  }
+  return out
 }
 
 /** One-line-per-element index of a model, for diffing before against after. */
@@ -1171,7 +1247,7 @@ function warningsFor(before, created, ops) {
 }
 
 /** Render the success summary the model reads. */
-function renderApplySummary({ pendingRev, applied, created, renamed, warnings, dangling }) {
+function renderApplySummary({ pendingRev, applied, created, renamed, warnings, dangling, liveSources }) {
   const lines = [`Board updated: ${applied} op(s) applied.`]
   if (created.length > 0) {
     lines.push(
@@ -1186,6 +1262,18 @@ function renderApplySummary({ pendingRev, applied, created, renamed, warnings, d
   }
   if (warnings.length > 0) lines.push(`warnings: ${warnings.join(' ')}`)
   if (dangling.length > 0) lines.push(`⚠ dangling edges: ${dangling.join(', ')}`)
+  // A live chart draws nothing until something writes to its source, and the Agent that just
+  // created one is exactly the caller about to write the script. Handing it the URL here is the
+  // difference between a chart that fills and a chart the model has to guess an address for.
+  if (Array.isArray(liveSources) && liveSources.length > 0) {
+    for (const entry of liveSources) {
+      lines.push(
+        `live source ${JSON.stringify(entry.source)}: read \`GET ${entry.url}\` (SSE), ` +
+          `append \`POST ${entry.url}\` with {${entry.shape}}, or replace the whole series with ` +
+          `\`PUT ${entry.url}\` and an array. Nothing has written to it yet.`,
+      )
+    }
+  }
   lines.push(
     `Expected new revision: ${pendingRev}. Treat it as a preview — read board_outline to get ` +
       'the authoritative rev and copy it into your next expected_revision.',

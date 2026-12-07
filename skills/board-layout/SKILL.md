@@ -206,3 +206,52 @@ rectangle you named, and waypoints bend the arrow through the points you gave.
    the next reflow.
 5. Does the page have edges? If the structure is about relationships, draw them — a board with
    zero edges has no arrow layer at all.
+
+## `live-chart`: numbers that are not in the document
+
+This is the one block whose content is **not** in the board. It carries only how to draw — a source
+name, which columns, an axis title — and the numbers arrive over HTTP while the board is open.
+
+That split is not a shortcut; it is the only shape that works. The board is a fold of its own
+`board_apply` calls and its state is checkpointed, so a value that changes every training step would
+mean either one tool call per step or one checkpoint per step. Neither is affordable.
+
+**Creating one.** `board_apply` prints the write URL back to you, so do not guess it:
+
+```
+{ "op": "add_block", "page": "train", "kind": "live-chart",
+  "source": "run42", "title": "训练曲线",
+  "series": [{"key":"loss","label":"loss"}, {"key":"acc","axis":"right"}],
+  "metrics": [{"key":"acc","format":"percent"}] }
+```
+
+- `source` — letters, digits, `_ . -`; it becomes a URL path segment. Source names are **global**,
+  so two sessions naming `run42` read the same numbers.
+- `series[].key` — a **column name in the rows you will write**. A key nothing ever sends draws
+  nothing, and that is the visible form of a typo.
+- `axis: "right"` — for a series on a different scale (loss and accuracy together). Without it,
+  accuracy near 1 is a flat line at the top of a loss axis near 3.
+- `logScale: true` — display only. Nothing is transformed, and non-positive values are skipped
+  rather than clamped.
+- `metrics[]` — latest-value readouts above the plot. `format: "percent"` prints `0.94` as `94%`;
+  it does **not** rescale what you stored.
+
+**Writing to it.** Three verbs, all on the same URL:
+
+```
+POST /dsh-superboard/live/run42   {"step":1,"loss":2.31,"acc":0.612}   # append one point
+POST /dsh-superboard/live/run42   [{"step":1,...},{"step":2,...}]      # append a batch
+PUT  /dsh-superboard/live/run42   [{"step":1,...}]                     # replace the whole series
+```
+
+A `POST` body that is an array replaces, because a whole-series write is a statement about what the
+source contains. `PUT` with `[]` clears it. Use the header `x-dsh-x-key: epoch` if your x column is
+not `step`.
+
+**What the block will not do for you.** No smoothing, no moving average, no log transform of the
+values. Do that where you compute the numbers — in the training loop — so the picture can be checked
+against its source. A board that filtered its own input would be a board whose chart nobody can
+audit.
+
+**The empty state is not a bug.** A chart with nothing written to it says so, and names the URL.
+Values written before the board was opened appear too: the stream sends the whole series on connect.

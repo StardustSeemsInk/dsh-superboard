@@ -94,7 +94,7 @@ interface RenderDiagnostic {
   firstFailedAtRev: string
 }
 
-type BlockKind = 'heading' | 'prose' | 'list' | 'code' | 'uml' | 'image' | 'pdf-page' | 'group'
+type BlockKind = 'heading' | 'prose' | 'list' | 'code' | 'uml' | 'image' | 'pdf-page' | 'group' | 'live-chart'
 ```
 
 ```ts
@@ -173,6 +173,7 @@ interface LayoutHints {
 type Block =
   | HeadingBlock | ProseBlock | ListBlock | CodeBlock
   | UmlBlock | ImageBlock | PdfPageBlock | GroupBlock
+  | LiveChartBlock
 
 /** 所有块的公共字段。 */
 interface BlockBase {
@@ -272,6 +273,40 @@ interface GroupBlock extends BlockBase {
   title?: string
   /** 子块 id，有序。子块仍然物理存在于同一页的 blocks 数组里（见下）。 */
   children: string[]
+}
+
+/**
+ * 实时图表：唯一一个内容不在文档里的块。
+ *
+ * 它只带「怎么画」——数据源名字、画哪几列、轴标题——数字在板子打开时经 HTTP 到达。
+ * 这不是偷懒：看板是自己 board_apply 调用序列的折叠结果，状态要打检查点，
+ * 而每个训练 step 都变的值要么意味着每 step 一次工具调用、要么每 step 一次检查点，
+ * 两者都不可接受。所以值走独立通道，按名字寻址，不进文档、不进哈希。
+ */
+interface LiveChartBlock extends BlockBase {
+  kind: 'live-chart'
+  /** 数据源名。全局共享：两个会话写 'run42' 读到的是同一组数字。 */
+  source: string                  // /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
+  title?: string
+  /** 画哪些列，按此顺序。key 是**写入行的字段名**。 */
+  series: Array<{
+    key: string
+    label?: string
+    /** 第二个值轴，给量级不同的序列用（loss 与 acc）。 */
+    axis?: 'left' | 'right'
+    color?: string
+  }>
+  /** 轴标题。**没有 key**：x 列由写入方用 `x-dsh-x-key` 头决定，写入时已归一成数字。 */
+  x?: { label?: string }
+  /** 仅换轴，不换数据：非正值跳过而不是夹取。 */
+  logScale?: boolean
+  /** 图上的最新值读数。`format: 'percent'` 只决定打印方式，不改存储值。 */
+  metrics?: Array<{
+    key: string
+    label?: string
+    unit?: string
+    format?: 'auto' | 'percent'
+  }>
 }
 ```
 

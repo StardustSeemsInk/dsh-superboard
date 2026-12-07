@@ -234,6 +234,31 @@ window.__ModuleLoader__.load({
       '.sb-diagramWait{min-width:0;}',
       '.sb-diagramNote{margin:6px 0 0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);}',
       '.sb-diagramError{margin:6px 0 0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary,var(--dsw-alias-brand-primary));overflow-wrap:anywhere;}',
+      // A live chart is a fixed-height box: the numbers change but the card must not, or a board
+      // would reflow under the reader every time a training step landed.
+      '.sb-chart{display:flex;flex-direction:column;gap:6px;min-width:0;}',
+      '.sb-chartTitle{margin:0;font-size:13px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-primary);}',
+      '.sb-chartMetrics{display:flex;flex-wrap:wrap;gap:4px 20px;}',
+      '.sb-chartMetric{display:flex;flex-direction:column;gap:1px;min-width:0;}',
+      '.sb-chartMetricLabel{font-size:10px;line-height:14px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;}',
+      '.sb-chartMetricValue{font-size:17px;line-height:22px;font-weight:600;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;}',
+      '.sb-chartMetricUnit{margin-left:2px;font-size:10px;line-height:14px;font-weight:400;color:var(--dsw-alias-label-tertiary);}',
+      // The body is a fixed 320 px and the SVG flexes inside it, so adding a legend takes space
+      // from the plot rather than making the card taller. A card that grew when a second series
+      // appeared would reflow the whole board mid-run.
+      '.sb-chartBody{display:flex;flex-direction:column;gap:4px;min-width:0;height:320px;}',
+      '.sb-chartSvg{display:block;width:100%;flex:1;min-height:0;}',
+      '.sb-chartLegendRow{display:flex;flex-wrap:wrap;gap:4px 14px;padding-left:2px;flex:none;}',
+      '.sb-chartLegendItem{display:inline-flex;align-items:center;gap:5px;font-size:10px;line-height:14px;color:var(--dsw-alias-label-secondary);white-space:nowrap;}',
+      '.sb-chartSwatch{display:inline-block;width:10px;height:2px;border-radius:1px;background:var(--dsw-alias-label-tertiary);}',
+      '.sb-chartLegendAxis{color:var(--dsw-alias-label-tertiary);}',
+      '.sb-chartGrid{stroke:var(--dsw-alias-border-l2);stroke-width:1;stroke-dasharray:2 3;}',
+      '.sb-chartAxis{stroke:var(--dsw-alias-border-l3);stroke-width:1;}',
+      '.sb-chartTick{fill:var(--dsw-alias-label-tertiary);font-size:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;}',
+      '.sb-chartLine{stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round;}',
+      '.sb-chartEmpty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;height:320px;border:1px dashed var(--dsw-alias-border-l2);border-radius:6px;}',
+      '.sb-chartHint{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);}',
+      '.sb-chartHintDim{margin:0;font-size:10px;line-height:15px;color:var(--dsw-alias-label-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere;text-align:center;padding:0 12px;}',
     ].join('')
 
     /** Render the stylesheet as a component so unmounting removes it. */
@@ -304,6 +329,17 @@ window.__ModuleLoader__.load({
           // produce a link that resolves to nothing.
           const caption = typeof block.caption === 'string' && block.caption !== '' ? `\n\n*${block.caption}*` : ''
           return `> PDF · \`${block.src ?? ''}\` 第 ${block.page ?? 1} 页${caption}`
+        }
+        case 'live-chart': {
+          // The numbers are not in this document and never were, so there is nothing to export:
+          // a chart would export as a picture of whatever the run happened to be doing at the
+          // moment someone clicked export, which is a lie the moment they paste it anywhere.
+          // What does travel is what the block actually says — where to look, and for what.
+          const series = (Array.isArray(block.series) ? block.series : [])
+            .map((entry) => `${entry.label ?? entry.key}${entry.axis === 'right' ? '(右轴)' : ''}`)
+            .join(' · ')
+          const head = typeof block.title === 'string' && block.title !== '' ? `**${block.title}**\n\n` : ''
+          return `${head}> 实时图表 · 数据源 \`${block.source ?? ''}\`${series === '' ? '' : ` · ${series}`}`
         }
         default:
           return ''
@@ -975,6 +1011,17 @@ window.__ModuleLoader__.load({
 
     /** Where a failed render goes, so it can reach the Agent even though the Agent cannot see it. */
     const RENDER_REPORT_URL = '/dsh-superboard/render-report'
+
+    /**
+     * Where a `live-chart` streams its points from.
+     *
+     * The same prefix accepts a `POST` to append and a `PUT` to replace, which is how the Agent
+     * seeds a chart and how a training script feeds it. The browser only ever reads.
+     */
+    const LIVE_URL_PREFIX = '/dsh-superboard/live/'
+
+    /** How many points to draw. Older points stay in the store; the picture shows a window. */
+    const LIVE_WINDOW = 300
 
     /**
      * pdf.js, and the three trees it fetches while rendering.
@@ -2096,6 +2143,596 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * A chart of numbers that are not in the document.
+     *
+     * **Why SVG by hand.** The board ships no charting runtime, and adding one would be the only
+     * dependency in this file whose bytes the user pays for on a board that may never contain a
+     * chart. A line plot against a linear axis is a few dozen lines of arithmetic; the alternative
+     * is roughly a megabyte of library to draw the same path.
+     *
+     * **What this deliberately does not do.** No smoothing, no moving average, no log transform of
+     * the data — `logScale` changes the axis the numbers are placed against, and the numbers
+     * themselves are plotted exactly as they arrived. A board that quietly filtered its input
+     * would be a board whose picture cannot be checked against its source, and the person writing
+     * the training loop already knows what they want to compute. Compute it there.
+     *
+     * The subscription is `EventSource`, which reconnects on its own and cannot be cancelled by a
+     * closed tab's teardown racing a pending fetch. Points are appended to a ref rather than to
+     * state per event: a training loop can emit far faster than React re-renders, and one state
+     * write per event would spend the whole budget on scheduling.
+     *
+     * @param props - `{ block, sessionId }`.
+     */
+    function LiveChart({ block, sessionId }) {
+      const theme = useDiagramTheme()
+      const pointsRef = React.useRef([])
+      const [status, setStatus] = React.useState('connecting')
+      const [revision, setRevision] = React.useState(0)
+      const source = block.source
+
+      React.useEffect(() => {
+        pointsRef.current = []
+        setStatus('connecting')
+        setRevision((current) => current + 1)
+        if (typeof EventSource !== 'function') {
+          setStatus('unsupported')
+          return undefined
+        }
+        const url = `${LIVE_URL_PREFIX}${encodeURIComponent(source)}`
+        const stream = new EventSource(url)
+        let queueFrame = 0
+
+        /**
+         * Redraw at most once per animation frame.
+         *
+         * Not an optimisation: a loop emitting 50 points a second would otherwise schedule 50
+         * renders, and each one re-lays-out the same `<svg>`. Coalescing to the frame keeps the
+         * chart at the display's rate no matter what the writer does.
+         */
+        const scheduleRedraw = () => {
+          if (queueFrame !== 0) return
+          queueFrame = window.requestAnimationFrame(() => {
+            queueFrame = 0
+            setRevision((current) => current + 1)
+          })
+        }
+
+        const accept = (points) => {
+          for (const point of points) {
+            if (point === null || typeof point !== 'object') continue
+            pointsRef.current.push(point)
+          }
+          // The window is what the picture shows; the store keeps more. Trimming here rather than
+          // in the store is what makes the store's capacity independent of this component's taste.
+          if (pointsRef.current.length > LIVE_WINDOW) {
+            pointsRef.current = pointsRef.current.slice(pointsRef.current.length - LIVE_WINDOW)
+          }
+        }
+
+        stream.addEventListener('open', () => setStatus('live'))
+        stream.addEventListener('snapshot', (event) => {
+          let points
+          try {
+            points = JSON.parse(event.data)
+          } catch {
+            return
+          }
+          if (!Array.isArray(points)) return
+          pointsRef.current = []
+          accept(points)
+          setStatus('live')
+          scheduleRedraw()
+        })
+        stream.addEventListener('append', (event) => {
+          let points
+          try {
+            points = JSON.parse(event.data)
+          } catch {
+            return
+          }
+          if (!Array.isArray(points)) return
+          accept(points)
+          setStatus('live')
+          scheduleRedraw()
+        })
+        stream.addEventListener('replace', (event) => {
+          let points
+          try {
+            points = JSON.parse(event.data)
+          } catch {
+            return
+          }
+          if (!Array.isArray(points)) return
+          pointsRef.current = []
+          accept(points)
+          setStatus('live')
+          scheduleRedraw()
+        })
+        // `waiting` means the source does not exist yet: a valid state, not an error, and the
+        // stream will start sending the moment something writes to it.
+        stream.addEventListener('waiting', () => setStatus('waiting'))
+        // EventSource reconnects by itself. Reporting `reconnecting` and letting it is better than
+        // closing and rebuilding, which would drop the points already drawn.
+        stream.addEventListener('error', () => {
+          if (stream.readyState === EventSource.CLOSED) setStatus('closed')
+          else setStatus('reconnecting')
+        })
+
+        return () => {
+          if (queueFrame !== 0) window.cancelAnimationFrame(queueFrame)
+          stream.close()
+        }
+      }, [source])
+
+      const palette = React.useMemo(() => categoricalPalette(readTokenColour), [theme.signature])
+      const points = pointsRef.current
+      // `revision` is in the dependency list on purpose: the points live in a ref, so nothing
+      // else would tell the geometry to recompute.
+      const geometry = React.useMemo(
+        () => chartGeometry(block, points, palette),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [block, revision, palette],
+      )
+
+      const header =
+        block.title === undefined
+          ? null
+          : h('p', { className: 'sb-chartTitle', 'data-superboard-field': 'title' }, block.title)
+
+      const metricRow =
+        block.metrics === undefined || block.metrics.length === 0
+          ? null
+          : h(
+              'div',
+              { className: 'sb-chartMetrics' },
+              block.metrics.map((metric) => {
+                const latest = latestValue(points, metric.key)
+                return h(
+                  'div',
+                  { className: 'sb-chartMetric', key: metric.key },
+                  h('span', { className: 'sb-chartMetricLabel' }, metric.label ?? metric.key),
+                  h(
+                    'span',
+                    { className: 'sb-chartMetricValue' },
+                    latest === undefined ? '—' : formatMetric(latest, metric),
+                    metric.unit === undefined ? null : h('span', { className: 'sb-chartMetricUnit' }, metric.unit),
+                  ),
+                )
+              }),
+            )
+
+      return h(
+        'div',
+        {
+          className: 'sb-chart',
+          'data-superboard-chart': '',
+          'data-superboard-source': block.source,
+          // The status rides the DOM so a screenshot or a test can tell "still connecting" from
+          // "connected and empty", which look identical otherwise.
+          'data-superboard-status': status,
+        },
+        header,
+        metricRow,
+        geometry === undefined
+          ? h(
+              'div',
+              { className: 'sb-chartEmpty' },
+              statusMessage(status, source, block),
+            )
+          : h(
+              'div',
+              { className: 'sb-chartBody' },
+              chartLegend(block, geometry, palette),
+              h(
+                'svg',
+                {
+                  className: 'sb-chartSvg',
+                  viewBox: `0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`,
+                  // The SVG is a fixed viewBox scaled by CSS, so text stays the size it was drawn at
+                  // relative to the card. Preserving the ratio would letterbox it inside a card of a
+                  // different shape, which is worse than a slightly different slope.
+                  preserveAspectRatio: 'none',
+                  role: 'img',
+                  'aria-label': chartSummary(block, geometry),
+                },
+                chartAxes(block, geometry, theme),
+                chartSeries(block, geometry, palette),
+              ),
+            ),
+      )
+    }
+
+    /** The drawn size of the plot, in SVG user units. */
+    const CHART_WIDTH = 640
+    const CHART_HEIGHT = 320
+
+    /** Space kept for labels around the plot area. */
+    const CHART_PAD_LEFT = 46
+    const CHART_PAD_RIGHT = 46
+    const CHART_PAD_TOP = 12
+    const CHART_PAD_BOTTOM = 26
+
+    /**
+     * Turn points plus a block into everything the SVG needs.
+     *
+     * Returns `undefined` when there is nothing to draw, which the caller shows as an empty state
+     * rather than as an axis with no data — the two read very differently and only one of them is
+     * a problem.
+     *
+     * @param block - the `live-chart` block.
+     * @param points - the points in the window, oldest first.
+     * @param palette - colours for series that name none.
+     * @returns the geometry, or `undefined`.
+     */
+    function chartGeometry(block, points, palette) {
+      const series = Array.isArray(block.series) ? block.series : []
+      if (series.length === 0 || points.length === 0) return undefined
+
+      const xs = []
+      for (const point of points) {
+        if (typeof point.x === 'number' && Number.isFinite(point.x)) xs.push(point.x)
+      }
+      if (xs.length === 0) return undefined
+      let xMin = xs[0]
+      let xMax = xs[0]
+      for (const x of xs) {
+        if (x < xMin) xMin = x
+        if (x > xMax) xMax = x
+      }
+      // A single point has no span. Give it one so it lands in the middle instead of dividing by
+      // zero — the common case when a chart is opened before the second step lands.
+      if (xMin === xMax) {
+        xMin -= 0.5
+        xMax += 0.5
+      }
+
+      const logScale = block.logScale === true
+      /** Resolve one series' value domain, honouring the axis it was assigned to. */
+      const domainOf = (axis) => {
+        let min = Infinity
+        let max = -Infinity
+        for (const entry of series) {
+          if ((entry.axis === 'right' ? 'right' : 'left') !== axis) continue
+          for (const point of points) {
+            const value = point.values?.[entry.key]
+            if (typeof value !== 'number' || !Number.isFinite(value)) continue
+            // A log axis cannot place a value at or below zero. Such values are skipped rather
+            // than clamped: clamping would draw a plausible line through data that is not there.
+            if (logScale && value <= 0) continue
+            if (value < min) min = value
+            if (value > max) max = value
+          }
+        }
+        if (min === Infinity) return undefined
+        if (min === max) {
+          // One value, or a flat run. Pad it so the line sits inside the box rather than on the
+          // top or bottom edge, where it looks like clipping.
+          const pad = Math.abs(min) > 1 ? Math.abs(min) * 0.05 : 0.5
+          min -= pad
+          max += pad
+          if (logScale && min <= 0) min = max / 10
+        }
+        return { min, max }
+      }
+
+      const left = domainOf('left')
+      const right = domainOf('right')
+      if (left === undefined && right === undefined) return undefined
+
+      const plotLeft = CHART_PAD_LEFT
+      const plotRight = CHART_WIDTH - (right === undefined ? CHART_PAD_RIGHT : CHART_PAD_RIGHT)
+      const plotTop = CHART_PAD_TOP
+      const plotBottom = CHART_HEIGHT - CHART_PAD_BOTTOM
+
+      /** Map a value onto the plot box for its axis. */
+      const place = (value, domain, axis) => {
+        if (domain === undefined) return NaN
+        if (logScale && value <= 0) return NaN
+        const from = logScale ? Math.log10(domain.min) : domain.min
+        const to = logScale ? Math.log10(domain.max) : domain.max
+        const at = logScale ? Math.log10(value) : value
+        if (to === from) return (plotTop + plotBottom) / 2
+        const fraction = (at - from) / (to - from)
+        return plotBottom - fraction * (plotBottom - plotTop)
+      }
+
+      const paths = []
+      series.forEach((entry, index) => {
+        const axis = entry.axis === 'right' ? 'right' : 'left'
+        const domain = axis === 'right' ? right : left
+        if (domain === undefined) return
+        let d = ''
+        let open = false
+        for (const point of points) {
+          const value = point.values?.[entry.key]
+          const x = typeof point.x === 'number' && Number.isFinite(point.x) ? point.x : undefined
+          if (x === undefined || typeof value !== 'number' || !Number.isFinite(value)) {
+            // A gap breaks the line rather than interpolating across it: a missing measurement is
+            // not evidence of a straight line between its neighbours.
+            open = false
+            continue
+          }
+          const px = plotLeft + ((x - xMin) / (xMax - xMin)) * (plotRight - plotLeft)
+          const py = place(value, domain, axis)
+          if (!Number.isFinite(py)) {
+            open = false
+            continue
+          }
+          d += `${open ? 'L' : 'M'}${round2(px)} ${round2(py)}`
+          open = true
+        }
+        if (d === '') return
+        paths.push({
+          key: entry.key,
+          label: entry.label ?? entry.key,
+          color: entry.color ?? palette[index % Math.max(1, palette.length)],
+          axis,
+          d,
+        })
+      })
+      if (paths.length === 0) return undefined
+
+      return {
+        xMin,
+        xMax,
+        left,
+        right,
+        logScale,
+        plot: { left: plotLeft, right: plotRight, top: plotTop, bottom: plotBottom },
+        paths,
+      }
+    }
+
+    /** Two decimals is plenty for a coordinate and keeps the path string short. */
+    function round2(value) {
+      return Math.round(value * 100) / 100
+    }
+
+    /**
+     * The grid, both value axes and the x axis.
+     *
+     * Drawn with plain SVG attributes rather than CSS classes for the ticks: the number of ticks
+     * depends on the data, so they are not a fixed set of elements a stylesheet could name.
+     */
+    function chartAxes(block, geometry, theme) {
+      const { plot } = geometry
+      const rows = []
+      const TICKS = 4
+      for (let index = 0; index <= TICKS; index += 1) {
+        const y = plot.top + ((plot.bottom - plot.top) * index) / TICKS
+        rows.push(h('line', {
+          key: `grid${index}`,
+          x1: plot.left,
+          x2: plot.right,
+          y1: y,
+          y2: y,
+          className: 'sb-chartGrid',
+        }))
+      }
+      rows.push(h('line', {
+        key: 'axisLeft',
+        x1: plot.left,
+        x2: plot.left,
+        y1: plot.top,
+        y2: plot.bottom,
+        className: 'sb-chartAxis',
+      }))
+      if (geometry.right !== undefined) {
+        rows.push(h('line', {
+          key: 'axisRight',
+          x1: plot.right,
+          x2: plot.right,
+          y1: plot.top,
+          y2: plot.bottom,
+          className: 'sb-chartAxis',
+        }))
+      }
+      rows.push(h('line', {
+        key: 'axisBottom',
+        x1: plot.left,
+        x2: plot.right,
+        y1: plot.bottom,
+        y2: plot.bottom,
+        className: 'sb-chartAxis',
+      }))
+
+      // Tick labels: four intervals is the most that stays readable at the card's height.
+      for (let index = 0; index <= TICKS; index += 1) {
+        const fraction = 1 - index / TICKS
+        const y = plot.top + ((plot.bottom - plot.top) * index) / TICKS
+        const leftValue = tickValue(geometry.left, fraction, geometry.logScale)
+        if (leftValue !== undefined) {
+          rows.push(h('text', {
+            key: `tickL${index}`,
+            x: plot.left - 6,
+            y: y + 3,
+            className: 'sb-chartTick',
+            textAnchor: 'end',
+          }, leftValue))
+        }
+        if (geometry.right !== undefined) {
+          const rightValue = tickValue(geometry.right, fraction, geometry.logScale)
+          if (rightValue !== undefined) {
+            rows.push(h('text', {
+              key: `tickR${index}`,
+              x: plot.right + 6,
+              y: y + 3,
+              className: 'sb-chartTick',
+              textAnchor: 'start',
+            }, rightValue))
+          }
+        }
+      }
+
+      // The x axis gets two labels, first and last: the intermediate steps are implied by the line.
+      rows.push(h('text', {
+        key: 'xmin',
+        x: plot.left,
+        y: plot.bottom + 16,
+        className: 'sb-chartTick',
+        textAnchor: 'start',
+      }, formatAxisNumber(geometry.xMin)))
+      rows.push(h('text', {
+        key: 'xmax',
+        x: plot.right,
+        y: plot.bottom + 16,
+        className: 'sb-chartTick',
+        textAnchor: 'end',
+      }, formatAxisNumber(geometry.xMax)))
+      if (typeof block.x?.label === 'string') {
+        rows.push(h('text', {
+          key: 'xlabel',
+          x: (plot.left + plot.right) / 2,
+          y: CHART_HEIGHT - 2,
+          className: 'sb-chartTick',
+          textAnchor: 'middle',
+        }, block.x.label))
+      }
+      // Read but not drawn: this keeps the theme signature in the dependency chain so a palette
+      // swap repaints the chart's series colours, which come from the same tokens.
+      rows.push(h('g', { key: 'theme', 'data-superboard-theme': theme.dark ? 'dark' : 'light' }))
+      return h('g', { key: 'axes' }, rows)
+    }
+
+    /** The value at a fraction up the axis, formatted for a tick. */
+    function tickValue(domain, fraction, logScale) {
+      if (domain === undefined) return undefined
+      if (logScale) {
+        const from = Math.log10(domain.min)
+        const to = Math.log10(domain.max)
+        return formatAxisNumber(10 ** (from + (to - from) * fraction))
+      }
+      return formatAxisNumber(domain.min + (domain.max - domain.min) * fraction)
+    }
+
+    /**
+     * A number short enough for an axis.
+     *
+     * Three significant figures rather than a fixed decimal count: a loss near 2 and a step count
+     * in the millions both have to be legible in the same amount of space, and a fixed precision
+     * makes one of them either noise or illegible.
+     */
+    function formatAxisNumber(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+      if (value === 0) return '0'
+      const magnitude = Math.abs(value)
+      if (magnitude >= 1000) {
+        if (magnitude >= 1e6) return `${round2(value / 1e6)}M`
+        if (magnitude >= 1e3) return `${round2(value / 1e3)}k`
+      }
+      if (magnitude < 0.01) return value.toExponential(1)
+      return String(Number(value.toPrecision(3)))
+    }
+
+    /** The series lines. The legend is HTML above the SVG, so it cannot cover the data. */
+    function chartSeries(block, geometry, palette) {
+      return h(
+        'g',
+        { key: 'series' },
+        geometry.paths.map((path) =>
+          h('path', {
+            key: `line-${path.key}`,
+            d: path.d,
+            className: 'sb-chartLine',
+            // An inline stroke rather than a class: the colour is per-series and can come from the
+            // block itself, so there is no fixed set of classes a stylesheet could carry.
+            style: path.color === undefined ? undefined : { stroke: path.color },
+            fill: 'none',
+          }),
+        ),
+      )
+    }
+
+    /**
+     * The legend, as HTML rather than SVG text.
+     *
+     * It used to be drawn inside the plot, and that is where it went wrong: at the card widths this
+     * board actually renders at, a legend at the top-left sat directly on top of the first series'
+     * opening segment. Text over a line is unreadable *and* hides the data it is naming.
+     *
+     * One series needs no key — its colour is explained by being the only line there.
+     */
+    function chartLegend(block, geometry, palette) {
+      if (geometry.paths.length < 2) return null
+      return h(
+        'div',
+        { className: 'sb-chartLegendRow' },
+        geometry.paths.map((path) =>
+          h(
+            'span',
+            { className: 'sb-chartLegendItem', key: path.key },
+            h('span', {
+              className: 'sb-chartSwatch',
+              style: path.color === undefined ? undefined : { background: path.color },
+            }),
+            path.label,
+            path.axis === 'right' ? h('span', { className: 'sb-chartLegendAxis' }, '右轴') : null,
+          ),
+        ),
+      )
+    }
+
+    /** The most recent non-null value for a key. */
+    function latestValue(points, key) {
+      for (let index = points.length - 1; index >= 0; index -= 1) {
+        const value = points[index]?.values?.[key]
+        if (typeof value === 'number' && Number.isFinite(value)) return value
+      }
+      return undefined
+    }
+
+    /**
+     * A metric's display text.
+     *
+     * `percent` is a unit, not a transform of the stored data — the number in the store is
+     * whatever the writer sent, and this only decides how to print it.
+     */
+    function formatMetric(value, metric) {
+      if (metric.format === 'percent') return `${round2(value * 100)}%`
+      if (Math.abs(value) >= 1000) return formatAxisNumber(value)
+      if (Math.abs(value) >= 1) return String(round2(value))
+      return value.toPrecision(3).replace(/\.?0+$/, '')
+    }
+
+    /** One line for a screen reader, since the picture itself says nothing. */
+    function chartSummary(block, geometry) {
+      const names = geometry.paths.map((path) => path.label).join('、')
+      return `${block.title ?? '实时图表'}：${names}，${geometry.paths.length} 条曲线，x 从 ${formatAxisNumber(geometry.xMin)} 到 ${formatAxisNumber(geometry.xMax)}`
+    }
+
+    /**
+     * What the empty box says.
+     *
+     * The distinction between "nothing has written yet" and "the connection failed" is the whole
+     * reason this is a function: both render an empty chart, and only one of them is something the
+     * reader can act on. Every message names the write URL, because the person looking at an empty
+     * chart is usually the one about to start the script that fills it.
+     */
+    function statusMessage(status, source, block) {
+      const url = `${LIVE_URL_PREFIX}${source}`
+      const series = (block.series ?? []).map((entry) => entry.key).join(', ')
+      if (status === 'waiting') {
+        return [
+          h('p', { key: 'top', className: 'sb-chartHint' }, `等待 ${source} 的第一个数据点…`),
+          h('p', { key: 'how', className: 'sb-chartHintDim' }, `POST ${url}  {"step":1,"${(block.series ?? [{ key: 'value' }])[0].key}":0.5}`),
+        ]
+      }
+      if (status === 'unsupported') {
+        return h('p', { key: 'top', className: 'sb-chartHint' }, '这个浏览器不支持实时数据流（EventSource）。')
+      }
+      if (status === 'closed') {
+        return h('p', { key: 'top', className: 'sb-chartHint' }, `与 ${source} 的连接已断开。`)
+      }
+      if (status === 'reconnecting') {
+        return h('p', { key: 'top', className: 'sb-chartHint' }, `正在重新连接 ${source}…`)
+      }
+      return [
+        h('p', { key: 'top', className: 'sb-chartHint' }, `已连接 ${source}，还没有数据。`),
+        h('p', { key: 'how', className: 'sb-chartHintDim' }, `把 ${series} 写进去就会出现在这里。`),
+      ]
+    }
+
+    /**
      * A picture the board points at.
      *
      * The block holds a path and the bytes belong to the filesystem, which means they can be moved,
@@ -2399,6 +3036,8 @@ window.__ModuleLoader__.load({
           )
         case 'uml':
           return h(Diagram, { block, sessionId })
+        case 'live-chart':
+          return h(LiveChart, { block, sessionId })
         case 'group':
           return h(
             'div',
@@ -4966,6 +5605,17 @@ window.__ModuleLoader__.load({
       // The diagram card and the class it puts on a code element. Exported for the same reason as
       // the rest: the failure this milestone fixes was invisible to every pure helper.
       Diagram,
+      // The chart, its geometry and its formatting. The geometry is pure — points in, path
+      // strings out — which is exactly the part worth a unit test: every failure here is a
+      // picture that is subtly wrong rather than one that throws.
+      LiveChart,
+      chartGeometry,
+      latestValue,
+      formatMetric,
+      formatAxisNumber,
+      chartSummary,
+      statusMessage,
+      tickValue,
       codeClass,
       svgDataUrl,
       wellFormedSvg,

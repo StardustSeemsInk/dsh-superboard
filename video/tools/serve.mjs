@@ -104,12 +104,70 @@ async function serveAbsoluteFile(urlPath, response) {
   }
 }
 
+/**
+ * A stand-in training run for the `live-chart` mirror.
+ *
+ * Deterministic: the same source name always yields the same points, because every scene in the
+ * promo must be a pure function of `t` and a random walk would break that.
+ */
+function demoSeries(name) {
+  const steps = name === 'val' ? 40 : 120
+  const out = []
+  for (let step = 1; step <= steps; step += 1) out.push({ x: step, values: nextValues(name, step) })
+  return out
+}
+
+/** The value pair at one step, from a deterministic pseudo-noise. */
+function nextValues(name, step) {
+  // A decaying loss and a saturating accuracy: the two shapes a training run actually has.
+  const wave = Math.sin(step * 1.7) * 0.5 + Math.sin(step * 0.31) * 0.5
+  if (name === 'val') {
+    return {
+      loss: Number((2.4 * Math.exp(-step / 26) + 0.12 + wave * 0.045).toFixed(4)),
+      acc: Number((0.94 - 0.6 * Math.exp(-step / 18) + wave * 0.008).toFixed(4)),
+    }
+  }
+  return {
+    loss: Number((2.9 * Math.exp(-step / 34) + 0.08 + wave * 0.06).toFixed(4)),
+    acc: Number((0.97 - 0.72 * Math.exp(-step / 22) + wave * 0.012).toFixed(4)),
+    lr: Number((0.003 * Math.pow(0.97, Math.floor(step / 10))).toFixed(6)),
+  }
+}
+
 const server = createServer(async (request, response) => {
   try {
     const urlPath = request.url === '/' ? '/index.html' : request.url
 
     if (urlPath.startsWith('/api/file')) {
       await serveAbsoluteFile(urlPath, response)
+      return
+    }
+
+    // `live-chart` streams from a plugin-owned route. This mirror exists for the same reason the
+    // mermaid and pdf routes do: without it the chart shows its "等待第一个数据点" empty state on
+    // every frame, which looks like a broken widget rather than a gap in this harness.
+    //
+    // The data is a stand-in for a training run — a plausible decaying loss and a rising accuracy
+    // with the usual noise. It is **not** a re-recording of a real run and does not claim to be;
+    // what is being verified here is the renderer, not the numbers.
+    if (urlPath.startsWith('/dsh-superboard/live/')) {
+      const name = decodeURIComponent(urlPath.slice('/dsh-superboard/live/'.length).split('?')[0])
+      response.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      })
+      response.write(': connected\n\n')
+      const points = demoSeries(name)
+      response.write(`event: snapshot\ndata: ${JSON.stringify(points)}\n\n`)
+      // One append after the snapshot, so a scene that waits can show the line growing.
+      const timer = setTimeout(() => {
+        const last = points[points.length - 1]
+        const next = { x: last.x + 1, values: nextValues(name, last.x + 1) }
+        response.write(`event: append\ndata: ${JSON.stringify([next])}\n\n`)
+      }, 400)
+      request.on('close', () => clearTimeout(timer))
       return
     }
 

@@ -49,6 +49,10 @@ export const BLOCK_KINDS = Object.freeze([
   'image',
   'pdf-page',
   'group',
+  // The one kind whose content is not in the document. A `live-chart` carries only how to draw
+  // — a source name, series keys, an axis label — and the numbers arrive over HTTP while the
+  // board is open. See `src/live.js` for why that split is not a shortcut.
+  'live-chart',
 ])
 
 /** Relationship vocabulary for edges. `rel` is optional — not every stroke needs an ontology. */

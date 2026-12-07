@@ -74,6 +74,15 @@ function everyKind() {
     { ...base, kind: 'image', src: '/a.png', alt: '图', caption: '说明' },
     { ...base, kind: 'pdf-page', src: '/a.pdf', page: 3, caption: '裁剪' },
     { ...base, kind: 'group', title: '组', children: ['bl_2'], layout: { template: 'flow' } },
+    {
+      ...base,
+      kind: 'live-chart',
+      source: 'train',
+      title: '训练曲线',
+      series: [{ key: 'loss' }, { key: 'acc', axis: 'right' }],
+      x: { label: 'step' },
+      metrics: [{ key: 'acc', format: 'percent' }],
+    },
   ]
 }
 

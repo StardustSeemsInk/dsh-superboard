@@ -145,6 +145,19 @@ function richWire() {
         // The inner container first: a group can only adopt what already exists.
         { op: 'add_block', page: 'main', kind: 'group', title: '内层', slug: 'inner', layout: { template: 'row' }, children: ['arch', 'intro'] },
         { op: 'add_block', page: 'main', kind: 'group', title: '外层', slug: 'outer', layout: { template: 'columns', params: { cols: 2 } }, children: ['inner', 'notes'] },
+        // A live chart with nothing written to its source yet — the state it is created in, and the
+        // one that mounts an empty box rather than an SVG.
+        {
+          op: 'add_block',
+          page: 'main',
+          kind: 'live-chart',
+          slug: 'curves',
+          title: '训练曲线',
+          source: 'train',
+          series: [{ key: 'loss' }, { key: 'acc', axis: 'right' }],
+          x: { label: 'step' },
+          metrics: [{ key: 'acc', format: 'percent' }],
+        },
         { op: 'set_layout', scope: 'main', template: 'grid', params: { minCardWidth: 240 } },
         { op: 'set_region', region: 'focus', blockIds: ['arch'], label: '重点', tone: 'warn' },
         { op: 'add_edge', from: 'arch', to: 'intro', rel: 'explains', label: '说明' },

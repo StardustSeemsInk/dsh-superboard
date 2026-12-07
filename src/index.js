@@ -34,6 +34,7 @@ import {
   foldActivity,
 } from './activity.js'
 import { emptyBoardDoc, BOARD_MODEL_VERSION } from './model.js'
+import { LiveSources } from './live.js'
 import { PdfFacts } from './pdf.js'
 import { boardDocSchema, boardWireSchema, toWire } from './schema.js'
 import { blockIndex, registerRuntimeRoutes, RenderReports } from './runtime.js'
@@ -81,10 +82,16 @@ export function apply(ctx) {
   // if it were written there. See `PdfFacts` in `src/pdf.js`.
   const pdfFacts = new PdfFacts()
 
+  // The numbers behind every `live-chart`. Deliberately **not** in the board state and not keyed by
+  // session: these change on a training loop's cadence, and a value that moves every step cannot be
+  // a folded event. Global by request, so one training run can feed a board open in three sessions
+  // without knowing any of them exist. See `src/live.js`.
+  const liveSources = new LiveSources()
+
   // Optional: a profile without a web server still gets the whole board, just without diagrams —
   // `ctx.inject` keeps the plugin inactive for services it does not have rather than throwing.
   ctx.inject(['webServer'], (scope) => {
-    registerRuntimeRoutes(scope, reports)
+    registerRuntimeRoutes(scope, reports, liveSources)
   })
 
   // The Agent-facing documentation, as a skill. It rides the host plane (this plugin's row is at

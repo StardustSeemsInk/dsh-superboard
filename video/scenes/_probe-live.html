@@ -1,0 +1,130 @@
+<!doctype html>
+<!--
+  A render check for the `live-chart` block.
+
+  Not part of the film. This exists because the chart is the one block whose correctness is
+  visual: a wrong domain, a line that bridges a gap, or a legend drawn over the plot are all
+  things that render without error. So this page mounts the **real** BoardView against a
+  **real** SSE stream (mirrored by `tools/serve.mjs`), and the capture tool screenshots it.
+
+  Open `/scenes/_probe-live.html`, then read `window.__liveReport` for what it found.
+-->
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>live-chart 渲染检查</title>
+    <link rel="stylesheet" href="./theme.css" />
+    <style>
+      html, body { margin: 0; padding: 0; background: #1e1e2e; }
+      #mount { width: 1400px; height: 1000px; }
+      .boardState { display: none; }
+      .boardState[data-on="1"] { display: block; }
+    </style>
+    <script src="/vendor/react.production.min.js"></script>
+    <script src="/vendor/react-dom.production.min.js"></script>
+    <script>window.__ModuleLoader__ = { load: (definition) => { window.__sbDef = definition } }</script>
+    <script src="/repo/src/client.js"></script>
+    <script src="/scenes/harness.js"></script>
+  </head>
+  <body>
+    <div id="mount"></div>
+    <script type="module">
+      const params = new URLSearchParams(location.search)
+      const state = params.get('state') ?? 'full'
+
+      /** A page that is nothing but charts, so nothing competes for attention. */
+      function chartPage(model) {
+        const page = {
+          id: 'pg_live',
+          slug: 'live',
+          alias: [],
+          blocks: [],
+          createdAtRev: 'r1-2b3c4d5e6f708',
+          layout: { template: 'columns', params: { cols: 2 } },
+        }
+        const base = {
+          alias: [],
+          anchors: [],
+          createdAtRev: 'r1-2b3c4d5e6f708',
+          updatedAtRev: 'r1-2b3c4d5e6f708',
+        }
+        page.blocks.push({
+          ...base,
+          id: 'bl_live1',
+          kind: 'live-chart',
+          slug: 'train-loss',
+          title: '训练 loss / acc',
+          source: 'train',
+          series: [
+            { key: 'loss', label: 'loss' },
+            { key: 'acc', label: 'acc', axis: 'right' },
+          ],
+          x: { label: 'step' },
+          metrics: [
+            { key: 'loss', label: 'loss' },
+            { key: 'acc', label: 'acc', format: 'percent' },
+            { key: 'lr', label: 'lr' },
+          ],
+        })
+        page.blocks.push({
+          ...base,
+          id: 'bl_live2',
+          kind: 'live-chart',
+          slug: 'train-log',
+          title: '对数坐标',
+          source: 'train',
+          series: [{ key: 'loss', label: 'loss' }],
+          logScale: true,
+        })
+        // A source nothing writes to: the empty state, which is what a chart looks like the
+        // moment it is created and is half of what this block has to get right.
+        page.blocks.push({
+          ...base,
+          id: 'bl_live3',
+          kind: 'live-chart',
+          slug: 'waiting',
+          title: '尚无数据的源',
+          source: 'nothing-here',
+          series: [{ key: 'value' }],
+        })
+        return { ...model, pages: [page] }
+      }
+
+      const harnessModule = window.SuperboardHarness
+      window.__ready = (async () => {
+        await harnessModule.startBoard({
+          sessionId: 'probe-live',
+          mutate: chartPage,
+        })
+        // Wait for the stream's snapshot to land and the geometry to be drawn.
+        const deadline = Date.now() + 6000
+        let drawn = 0
+        while (Date.now() < deadline) {
+          drawn = document.querySelectorAll('.sb-chartLine').length
+          if (drawn > 0) break
+          await new Promise((resolve) => setTimeout(resolve, 120))
+        }
+        // One more frame so the append event lands too.
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+
+        const charts = [...document.querySelectorAll('[data-superboard-chart]')]
+        window.__liveReport = {
+          charts: charts.length,
+          statuses: charts.map((chart) => chart.getAttribute('data-superboard-status')),
+          sources: charts.map((chart) => chart.getAttribute('data-superboard-source')),
+          lines: document.querySelectorAll('.sb-chartLine').length,
+          paths: [...document.querySelectorAll('.sb-chartLine')].map((line) => line.getAttribute('d')),
+          ticks: document.querySelectorAll('.sb-chartTick').length,
+          legends: [...document.querySelectorAll('.sb-chartLegend')].map((node) => node.textContent),
+          metrics: [...document.querySelectorAll('.sb-chartMetric')].map((node) => node.textContent),
+          emptyHints: [...document.querySelectorAll('.sb-chartHint')].map((node) => node.textContent),
+          svgHeights: [...document.querySelectorAll('.sb-chartSvg')].map((svg) => svg.getBoundingClientRect().height),
+        }
+        return window.__liveReport
+      })()
+      window.__ready.catch((error) => {
+        window.__liveReport = { error: String(error && error.stack ? error.stack : error) }
+      })
+    </script>
+  </body>
+</html>

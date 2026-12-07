@@ -28,6 +28,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import {
+  MAX_SOURCES,
+  isSourceName,
+  normaliseRow,
+  readWriteBody,
+} from './live.js'
+
 /** Where the browser loads the vendored mermaid bundle. */
 export const MERMAID_ROUTE = '/dsh-superboard/mermaid.min.js'
 
@@ -44,6 +51,20 @@ export const PDF_MODULE_ROUTE = '/dsh-superboard/pdfjs/pdf.min.mjs'
 export const PDF_WORKER_ROUTE = '/dsh-superboard/pdfjs/pdf.worker.min.mjs'
 export const PDF_ASSETS_ROUTE = '/dsh-superboard/pdfjs/assets/'
 
+/**
+ * Where a `live-chart` block's data is written and read.
+ *
+ * One prefix serves both directions, because a source is one thing:
+ *
+ *   - `GET  /dsh-superboard/live/<source>` → SSE stream of points
+ *   - `POST /dsh-superboard/live/<source>` → append one point
+ *   - `PUT  /dsh-superboard/live/<source>` → replace the whole series
+ *
+ * The Agent writes with the same two verbs a training loop uses; nothing here needs to know
+ * whether the caller was a model, a shell command, or a Python process.
+ */
+export const LIVE_ROUTE = '/dsh-superboard/live/'
+
 const MANIFEST_URL = new URL('../vendor/mermaid.json', import.meta.url)
 const RUNTIME_URL = new URL('../vendor/mermaid.min.js', import.meta.url)
 const PDF_MANIFEST_URL = new URL('../vendor/pdf.json', import.meta.url)
@@ -57,6 +78,15 @@ const MAX_INPUT_CHARS = 64 * 1024
 
 /** The request body is bounded before it is parsed, so a bad client cannot allocate here. */
 const MAX_BODY_BYTES = 128 * 1024
+
+/**
+ * A live write may be bigger than a render report, because a whole-series `PUT` is one body.
+ *
+ * 8 MB is about 80,000 points at 100 bytes each: enough that seeding a chart from an existing run
+ * is one request, and small enough that a runaway writer is stopped by a 413 rather than by the
+ * process running out of memory.
+ */
+const LIVE_BODY_BYTES = 8 * 1024 * 1024
 
 /**
  * What the asset trees are served as.
@@ -206,10 +236,15 @@ export function blockIndex(model) {
  * to loopback; there is no session cookie on these paths, which is why the report route takes
  * only three bounded strings and can never write to the board.
  *
+ * `liveSources` is passed in rather than built here because the Agent-facing tools need to read
+ * the same table: `board_apply` reports the write URL of every source the board shows, and that
+ * report is the whole way a model learns the address without guessing.
+ *
  * @param ctx - the plugin's fiber context, with `webServer` available.
  * @param reports - the report store the outline reads.
+ * @param liveSources - the process-wide live data sources.
  */
-export function registerRuntimeRoutes(ctx, reports) {
+export function registerRuntimeRoutes(ctx, reports, liveSources) {
   const manifest = readRuntimeManifest()
   if (manifest === undefined) {
     ctx.logger?.warn?.(
@@ -271,6 +306,16 @@ export function registerRuntimeRoutes(ctx, reports) {
         handler: (req, res) => receiveReport(req, res, reports),
       }),
     'dsh-superboard: render report route',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'prefix',
+        path: LIVE_ROUTE,
+        handler: (req, res) => serveLive(req, res, liveSources),
+      }),
+    'dsh-superboard: live source route',
   )
 }
 
@@ -457,6 +502,227 @@ function receiveReport(req, res, reports) {
       if (!res.headersSent) res.writeHead(400)
       res.end()
     })
+}
+
+/**
+ * Hand out the live route as a bare `(req, res)` handler.
+ *
+ * Only for the test that drives the route over a real socket: the route's contract is HTTP, so
+ * the honest way to check it is a real request, and the plugin's own registration is not on the
+ * path of a unit test. Not exported from the package.
+ *
+ * @param liveSources - the store to serve.
+ * @returns the handler.
+ */
+export function registerLiveForTest(liveSources) {
+  return (req, res) => serveLive(req, res, liveSources)
+}
+
+/**
+ * Serve one live data source: read it as a stream, or write to it.
+ *
+ * The three verbs are the whole API, and the split is deliberate:
+ *
+ *   - `GET` streams. It is `text/event-stream`, so the gzip middleware skips it (a buffered
+ *     event stream arrives all at once, which is the same as no stream at all) and the response
+ *     is held open for as long as the tab lives.
+ *   - `POST` appends. This is what a training loop calls: one request per step or per small
+ *     batch, no coordination with anything else.
+ *   - `PUT` replaces. This is what the Agent calls to seed a chart from data it already has, and
+ *     what anything calls to clear a source — `[]` is a legal, meaningful body.
+ *
+ * There is no session cookie here and no way to reach the board: a source is a bag of numbers
+ * addressed by name, and the only thing a writer can affect is what one block draws.
+ *
+ * @param req - the HTTP request.
+ * @param res - the HTTP response.
+ * @param liveSources - the process-wide store.
+ */
+function serveLive(req, res, liveSources) {
+  const name = decodeURIComponent(req.url.slice(LIVE_ROUTE.length).split('?')[0] ?? '')
+  if (!liveSources) {
+    writeJson(res, 503, { error: 'live sources are unavailable' })
+    return
+  }
+  if (!isSourceName(name)) {
+    writeJson(res, 400, {
+      error:
+        'a source name must match /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/ — letters, digits, ' +
+        'underscore, dot and dash, not starting with a dot or dash',
+    })
+    return
+  }
+
+  // A cross-site POST here would let any page the user visits push numbers onto a board it can
+  // name. The write path is loopback-only for the same reason.
+  if (req.headers['sec-fetch-site'] === 'cross-site') {
+    writeJson(res, 403, { error: 'cross-site writes are refused' })
+    return
+  }
+
+  if (req.method === 'GET') {
+    streamLive(req, res, liveSources, name)
+    return
+  }
+  if (req.method !== 'POST' && req.method !== 'PUT') {
+    res.writeHead(405, { allow: 'GET, POST, PUT' })
+    res.end()
+    return
+  }
+
+  const source = liveSources.get(name)
+  if (source === undefined) {
+    writeJson(res, 429, {
+      error: `too many live sources (limit ${MAX_SOURCES}); reuse one of: ${liveSources
+        .names()
+        .join(', ') || '(none yet)'}`,
+    })
+    return
+  }
+
+  readBody(req, LIVE_BODY_BYTES)
+    .then((body) => {
+      let parsed
+      try {
+        parsed = JSON.parse(body)
+      } catch {
+        writeJson(res, 400, { error: 'the body must be JSON' })
+        return
+      }
+      const write = readWriteBody(parsed)
+      if (write === undefined) {
+        writeJson(res, 400, {
+          error:
+            'the body must be one point ({step, loss, ...}), an array of them, or {rows: [...]}',
+        })
+        return
+      }
+      const xKey = typeof req.headers['x-dsh-x-key'] === 'string' ? req.headers['x-dsh-x-key'] : 'step'
+      const points = []
+      let skipped = 0
+      for (const row of write.rows) {
+        const point = normaliseRow(row, xKey)
+        if (point === undefined) {
+          skipped += 1
+          continue
+        }
+        points.push(point)
+      }
+      if (points.length === 0 && write.rows.length > 0) {
+        writeJson(res, 400, {
+          error:
+            `no usable point in ${write.rows.length} row(s). Each row needs a numeric ` +
+            `${JSON.stringify(xKey)} and at least one numeric field.`,
+          skipped,
+        })
+        return
+      }
+
+      // PUT always replaces, even with rows that were all rejected: an explicit whole-series
+      // write says what the source now contains, and "contains nothing" is a legitimate answer.
+      const whole = req.method === 'PUT' || write.whole
+      if (whole) source.replace(points)
+      else for (const point of points) source.push(point)
+      source.broadcast(whole ? [] : points)
+
+      writeJson(res, 200, {
+        source: name,
+        mode: whole ? 'replace' : 'append',
+        accepted: points.length,
+        skipped,
+        revision: source.revision,
+        total: source.points.length,
+        listeners: source.listeners.size,
+      })
+    })
+    .catch(() => {
+      if (!res.headersSent) writeJson(res, 400, { error: 'the body could not be read' })
+      else res.end()
+    })
+}
+
+/**
+ * Hold a `GET` open and push points as they arrive.
+ *
+ * The first frame is `snapshot` — the whole series, so a tab that connects mid-run draws the
+ * history immediately rather than from the moment it opened. After that each frame is `append`.
+ * A comment line is written every 15 s to keep an idle connection alive through anything sitting
+ * between the loopback socket and the browser.
+ *
+ * @param req - the HTTP request, listened to for close.
+ * @param res - the HTTP response.
+ * @param liveSources - the process-wide store.
+ * @param name - the validated source name.
+ */
+function streamLive(req, res, liveSources, name) {
+  // Reading does not create: a chart pointed at a source nothing has written to yet should show
+  // its empty state and wait, not quietly allocate a slot that counts against the limit.
+  const source = liveSources.peek(name)
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  res.write(': connected\n\n')
+
+  if (source === undefined) {
+    // Still a valid stream: the source may be created by the first write at any moment, so this
+    // waits instead of 404-ing and forcing the client to retry with backoff.
+    res.write('event: waiting\ndata: {}\n\n')
+    const poll = setInterval(() => {
+      const created = liveSources.peek(name)
+      if (created === undefined) return
+      clearInterval(poll)
+      res.write(`event: snapshot\ndata: ${JSON.stringify(created.snapshot())}\n\n`)
+      subscribeLive(res, created)
+    }, 500)
+    req.on('close', () => clearInterval(poll))
+    return
+  }
+  res.write(`event: snapshot\ndata: ${JSON.stringify(source.snapshot())}\n\n`)
+  subscribeLive(res, source)
+}
+
+/**
+ * Attach a response to a source, with the keep-alive and teardown.
+ *
+ * @param res - the open response.
+ * @param source - the live source.
+ */
+function subscribeLive(res, source) {
+  const unsubscribe = source.subscribe((event) => {
+    const payload = event.kind === 'replace' ? event.points : event.points
+    res.write(`event: ${event.kind}\ndata: ${JSON.stringify(payload)}\n\n`)
+  })
+  const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15000)
+  const done = () => {
+    clearInterval(keepAlive)
+    unsubscribe()
+  }
+  res.on('close', done)
+  res.on('error', done)
+}
+
+/**
+ * Write a small JSON response.
+ *
+ * @param res - the HTTP response.
+ * @param status - the status code.
+ * @param body - the JSON-serialisable body.
+ */
+function writeJson(res, status, body) {
+  if (res.headersSent) {
+    res.end()
+    return
+  }
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store',
+  })
+  res.end(text)
 }
 
 /**
